@@ -15,7 +15,7 @@ static int clip_rows(const canvas_t *cv, int *ya, int *yb)
 
 static inline void plot(uint32_t *row, int x, uint32_t c, int a)
 {
-    if (a >= 256) row[x] = c;
+    if (a >= 256) row[x] = c | GFX_OPAQUE;
     else if (a > 0) row[x] = gfx_mix(row[x], c, (uint32_t)a);
 }
 
@@ -46,6 +46,48 @@ static void vspan(canvas_t *cv, int x, int y0, int y1, uint32_t c, int a)
     for (int y = y0; y <= y1; y++) plot(gfx_row(cv, y), x, c, a);
 }
 
+#if RADAR_OVERLAY
+/* a layout pixel's run of glass pixels along one axis, from e0 to e1 in 1/2^GFX_SCALE_SHIFT of a
+ * glass pixel: the first and last as much as they are covered. chipguyhere: the ends used to be rounded
+ * down to whole glass pixels, up to 7/8 of one short at 15/8, and the chamfered boxes' cut corners
+ * (round-ended lines placed exactly) no longer met their straight sides. the boards with the moving
+ * layer only, for now: the 5" boards, the 7" and the Tab5 draw their lines as they did */
+static inline int cover(int g, int e0, int e1)
+{
+    const int one = 1 << GFX_SCALE_SHIFT, lo = g * one > e0 ? g * one : e0, hi = (g + 1) * one < e1 ? (g + 1) * one : e1;
+    return hi > lo ? hi - lo : 0;
+}
+
+CORE_HOT void gfx_hline(canvas_t *cv, int x0, int x1, int y, uint32_t c, int a)
+{
+    if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
+    const int f0 = x0 * GFX_SCALE_NUM, f1 = (x1 + 1) * GFX_SCALE_NUM;           // along
+    const int xs = f0 >> GFX_SCALE_SHIFT, xe = (f1 - 1) >> GFX_SCALE_SHIFT;
+    const int e0 = y * GFX_SCALE_NUM, e1 = e0 + GFX_SCALE_NUM;                 // across
+    for (int r = e0 >> GFX_SCALE_SHIFT; r << GFX_SCALE_SHIFT < e1; r++) {
+        const int ar = a * cover(r, e0, e1) >> GFX_SCALE_SHIFT;
+        if (xs == xe) { hspan(cv, xs, xs, r, c, ar * cover(xs, f0, f1) >> GFX_SCALE_SHIFT); continue; }
+        hspan(cv, xs, xs, r, c, ar * cover(xs, f0, f1) >> GFX_SCALE_SHIFT);
+        hspan(cv, xs + 1, xe - 1, r, c, ar);
+        hspan(cv, xe, xe, r, c, ar * cover(xe, f0, f1) >> GFX_SCALE_SHIFT);
+    }
+}
+
+CORE_HOT void gfx_vline(canvas_t *cv, int x, int y0, int y1, uint32_t c, int a)
+{
+    if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
+    const int f0 = y0 * GFX_SCALE_NUM, f1 = (y1 + 1) * GFX_SCALE_NUM;           // along
+    const int ys = f0 >> GFX_SCALE_SHIFT, ye = (f1 - 1) >> GFX_SCALE_SHIFT;
+    const int e0 = x * GFX_SCALE_NUM, e1 = e0 + GFX_SCALE_NUM;                 // across
+    for (int r = e0 >> GFX_SCALE_SHIFT; r << GFX_SCALE_SHIFT < e1; r++) {
+        const int ar = a * cover(r, e0, e1) >> GFX_SCALE_SHIFT;
+        if (ys == ye) { vspan(cv, r, ys, ys, c, ar * cover(ys, f0, f1) >> GFX_SCALE_SHIFT); continue; }
+        vspan(cv, r, ys, ys, c, ar * cover(ys, f0, f1) >> GFX_SCALE_SHIFT);
+        vspan(cv, r, ys + 1, ye - 1, c, ar);
+        vspan(cv, r, ye, ye, c, ar * cover(ye, f0, f1) >> GFX_SCALE_SHIFT);
+    }
+}
+#else
 CORE_HOT void gfx_hline(canvas_t *cv, int x0, int x1, int y, uint32_t c, int a)
 {
     if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
@@ -61,6 +103,7 @@ CORE_HOT void gfx_vline(canvas_t *cv, int x, int y0, int y1, uint32_t c, int a)
     vspan(cv, r, ya, yb, c, x & 1 ? a / 2 : a);
     vspan(cv, r + 1, ya, yb, c, x & 1 ? a : a / 2);
 }
+#endif
 #else
 CORE_HOT void gfx_hline(canvas_t *cv, int x0, int x1, int y, uint32_t c, int a)
 {
@@ -215,6 +258,27 @@ CORE_HOT void gfx_disc(canvas_t *cv, float cx, float cy, float r, uint32_t c, in
     float ro = r + 1.0f;
     int ya = (int)floorf(cy - ro), yb = (int)ceilf(cy + ro);
     if (!clip_rows(cv, &ya, &yb)) return;
+#if GFX_SOFT_FLOAT
+    /* the C3: in whole numbers, 1/16 px, as the glow. the coverage r + 0.5 - d is whole inside r - 0.5
+     * and none outside r + 0.5, which squares tell apart; only the pixels of the edge take a root.
+     * a float a pixel there made the clouds of the WEATHER look half its frame */
+    const int32_t cx16 = (int32_t)lroundf(cx * 16.0f), cy16 = (int32_t)lroundf(cy * 16.0f), r16 = (int32_t)lroundf(r * 16.0f);
+    const int32_t out = r16 + 8, in = r16 - 8, out2 = out * out, in2 = in > 0 ? in * in : -1;
+    if (out <= 0) return;                              // under -0.5 px: nothing, as the floats find
+    const int xa = imax((int)floorf(cx - ro), 0), xb = imin((int)ceilf(cx + ro), GFX_PW - 1);
+    for (int y = ya; y <= yb; y++) {
+        const int32_t dy = y * 16 - cy16, dy2 = dy * dy;
+        if (dy2 >= out2) continue;
+        uint32_t *row = gfx_row(cv, y);
+        for (int x = xa; x <= xb; x++) {
+            const int32_t dx = x * 16 - cx16, d2 = dx * dx + dy2;
+            if (d2 >= out2) continue;
+            if (d2 <= in2) { plot(row, x, c, a); continue; }
+            const int32_t cov = out - (int32_t)gfx_isqrt((uint32_t)d2);   // 1 .. 16
+            plot(row, x, c, cov >= 16 ? a : (a * cov) >> 4);
+        }
+    }
+#else
     for (int y = ya; y <= yb; y++) {
         float dy = (float)y - cy;
         int xa = imax((int)floorf(cx - ro), 0), xb = imin((int)ceilf(cx + ro), GFX_PW - 1);
@@ -227,6 +291,7 @@ CORE_HOT void gfx_disc(canvas_t *cv, float cx, float cy, float r, uint32_t c, in
             plot(row, x, c, (int)(a * cov));
         }
     }
+#endif
 }
 
 // soft additive glow, (1 - d^2/r^2)^2 so no sqrt needed. in 1/16 px, whole numbers

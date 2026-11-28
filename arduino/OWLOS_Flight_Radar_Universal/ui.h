@@ -10,6 +10,7 @@
 #include "map.h"
 #include "watch.h"
 #include "light.h"
+#include "weather.h"
 
 enum { VIEW_MAIN, VIEW_LIST, VIEW_SETUP, VIEW_CAL, VIEW_WIFI, VIEW_KEYS, VIEW_ABOUT };   /* WIFI: the networks, KEYS: the password */
 enum { KB_PASS, KB_HOME, KB_WATCH };               /* what the keyboard types */
@@ -19,8 +20,24 @@ enum { SRC_FREE, SRC_FR24 };                       /* where the planes come from
 enum { FREE_ADSB_LOL, FREE_ADSB_FI, FREE_SERVERS };           /* open, no key: airplanes.live and adsb.one closed to strangers */
 enum { DIST_KM, DIST_NM, DIST_MI };
 enum { ALT_FT, ALT_M };
-enum { LOOK_RADAR, LOOK_MAP, LOOK_CLASSIC, LOOKS };   /* the beam over the ground, the flat map, the map in its own colours */
-#define RANGE_MIN 2.0f                              /* the radius of the scope, in the distance unit */
+/* the beam over the ground, the flat map, the map in its own colours, the next 24 hours' weather on the dial */
+enum { LOOK_RADAR, LOOK_MAP, LOOK_CLASSIC, LOOK_WEATHER, LOOKS };
+/* the WEATHER look's pages, a tap on the dial or the graph (or BOOT) to the next: the day on the dial, the
+ * pressure a day back and a day on, the temperature and the rain by the hour */
+enum { WXP_DIAL, WXP_PRESSURE, WXP_TEMP, WX_PAGES };
+/* the map's names on the dark looks: a letter's soft edge (map.h M_SOFT) at half the letter's light, at a
+ * quarter, or as bright as the letter. light on dark reads fatter than dark on light, and the tiles' names
+ * and the screens differ: what reads best is the eye's to say. the classic look draws them as the tiles do */
+enum { NAMES_SOFT, NAMES_THIN, NAMES_BOLD, NAMES_STYLES };
+/* the weather's units, SET's UNITS tab: 0 each the home country's own (the US's Fahrenheit, inches and mph,
+ * the millimetres of mercury east of Poland...), else one of these. the pressure in hPa and inHg is at the
+ * sea's level as forecasts give it, in mmHg at home's height as a barometer there reads */
+enum { TEMP_AUTO, TEMP_C, TEMP_F, TEMP_UNITS };
+enum { PRES_AUTO, PRES_HPA, PRES_MMHG, PRES_INHG, PRES_UNITS };
+enum { WIND_AUTO, WIND_KMH, WIND_MS, WIND_MPH, WIND_KN, WIND_UNITS };
+enum { RAIN_AUTO, RAIN_MM, RAIN_IN, RAIN_UNITS };
+typedef struct { uint8_t temp, pres, wind, rain; } wx_units_t;
+#define RANGE_MIN 2.0f                             /* the radius of the scope, in the distance unit */
 #define RANGE_MAX 250.0f
 
 /* settings the screen shows and changes. saved by the firmware */
@@ -63,12 +80,14 @@ typedef struct {
 void scope_opt_defaults(scope_opt_t *o);
 float range_km(const fr_cfg_t *c);                 /* the radius of the scope */
 float unit_km(int dist_unit);                      /* km in one of DIST_* */
+const char *unit_name(int dist_unit);              /* KM, NM or MI */
 
 /* a network the board heard when it looked round */
 typedef struct {
     char    ssid[33];
     int8_t  rssi;          /* dBm */
     uint8_t open;          /* no password */
+    uint8_t kept;          /* the board remembers it: a tap joins it */
 } ap_t;
 
 #define UI_APS 16
@@ -81,7 +100,7 @@ typedef struct {
     uint8_t  wifi;         /* connected */
     uint8_t  has_key;      /* an FR24 key is stored */
     uint8_t  demo;         /* no WiFi set, or it is not there: the demo sky is up */
-    char     ssid[33];
+    char     ssid[33];     /* the one it is on or is trying, of those it remembers */
     char     ip[16];
     char     server[24];   /* who answered last */
     int      http;         /* last HTTP status, 0 none */
@@ -107,6 +126,13 @@ typedef struct {
     uint8_t light;         /* ui_t.light changed: use it, keep it */
     uint8_t opt;           /* ui_t.opt changed: use it, keep it */
     uint8_t light_test;    /* the LED's red, green, blue */
+    uint8_t help;          /* ui_t.help changed: use it, keep it */
+    uint8_t bare;          /* ui_t.bare changed: keep it */
+    uint8_t backlight;     /* ui_t.backlight changed: use it, keep it */
+    uint8_t night;         /* ui_t.night changed: use it, keep it */
+    uint8_t alerts;        /* ui_t.alerts changed: keep it */
+    uint8_t units;         /* ui_t.units changed: keep it */
+    uint8_t names;         /* ui_t.names changed: keep it */
 } ui_cmd_t;
 
 #define TRAIL_GAP INT16_MIN       /* a trail point off the scope: the trail breaks there */
@@ -140,8 +166,16 @@ typedef struct {
     int      t_down, t_x0, t_y0, t_x, t_y, t_moved, t_long, t_ns, t_hit, t_reps, t_rpt, t_scroll0;
     uint32_t t_since, t_rep;
     int      t_turn;       /* the finger turns the map (1, on the rim) or zooms it (2, inside) */
+    uint8_t  t_panel;      /* 1 + whether the panel was shown when that began: the scope stays put under the finger, 0 none */
     float    t_a0, t_r0, t_up0, t_range0;
     int16_t  t_sx[16], t_sy[16];
+    /* (chipguyhere) momentum: a list let go while it moves goes on by itself, slowing (ui_frame steps it) */
+    uint8_t  fling;        /* 1 while the list coasts */
+    uint8_t  t_caught;     /* this press stopped a coasting list: it is not a tap, a long press or a repeat */
+    int16_t  fl_y;         /* while dragging: the finger's last y that moved */
+    uint32_t fl_at;        /* while dragging: when it moved; while coasting: the last step */
+    float    fl_v;         /* the scroll's speed, layout pixels a ms (+: further down the list) */
+    float    fl_pos;       /* while coasting: the scroll, unrounded */
     /* touch alignment */
     touch_cal_t cal;
     int      cal_step;
@@ -154,6 +188,9 @@ typedef struct {
     char     toast[40];
     uint32_t menu_until;   /* round glass: the HUE LIST SET row shows till then */
     uint8_t  panel_open;   /* the square map: the panel slid in over it (the three dots) */
+    uint8_t  bare;         /* the radar without its panel, the scope in the middle (its three dots). the firmware keeps it */
+    uint8_t  backlight;    /* the screen's light, a step of UI_BACKLIGHTS, 0 the brightest. SET's BACKLIGHT, the firmware keeps it */
+    uint8_t  night;        /* SET's NIGHT: 0 off, else the step the light goes down to while the sun is down at home */
     /* the WiFi page and its keyboard. the keyboard types the home and the watch list too */
     int      wifi_scroll;
     char     wifi_ssid[33];
@@ -163,21 +200,84 @@ typedef struct {
     uint8_t  kb_mode;          /* KB_PASS, KB_HOME, KB_WATCH: what the keyboard types */
     watchlist_t watch;         /* the firmware's list, copied in like net: for SET */
     light_cfg_t light;         /* what lights the LED on the back (core/light.h), SET's LED rows */
+    uint8_t  help;             /* counted on the site's map of boards: 0 never asked, 1 yes, 2 no. SET's COUNT ME */
     char     newest[12];       /* the version the site has, "": not heard yet. the firmware copies it in like net */
     int      about_back;       /* the view ABOUT goes back to */
     uint8_t  kb_page;          /* 0 small letters, 1 capitals, 2 signs */
     uint8_t  kb_show;          /* the password in clear, not dots */
     uint32_t kb_typed;         /* when the last letter came: it shows a moment before it turns to a dot */
     const map_t *map;      /* the ground under the scope, NULL: none */
+    const weather_t *wx;   /* the forecast for the WEATHER look, NULL: none yet */
+    uint8_t  wx_page;      /* the WEATHER look's page shown, WXP_*: the dial each time the look comes */
+    uint8_t  alerts;      /* the weather's warnings shown on every look, 1 << WXA_* (weather.h): SET's DATA tab,
+                              all of them at first. the firmware keeps it */
+    wx_units_t units;      /* the weather's units, SET's UNITS tab: 0 each home's country's own. the firmware keeps it */
+    uint8_t  names;        /* NAMES_*: the map's names on the dark looks, SET's MAP NAMES. the firmware keeps it */
+    char     home_cc[3];   /* home's country, its two small letters, "" not known: the firmware copies it in like net */
+    wx_alert_t alert;      /* the warnings now: ui_frame works them out of wx each frame */
+    uint8_t  alert_was[WXA_KINDS];   /* their levels the frame before */
+    uint8_t  alert_new;    /* the kinds that came or got worse this frame (1 << WXA_*): the firmware lights the LED */
     uint32_t prof[6];      /* us spent a layer, summed till the firmware logs them: background, disc,
                               compass, planes, panel, the rest */
 } ui_t;
+
+/* a deadline in the 32-bit milliseconds still ahead. 0 is none: ui_frame lets a passed one go at once,
+ * or 24.8 days on the clock would wrap round to it and read it as ahead again, a toast back for good */
+static inline int ui_until(uint32_t until, uint32_t now) { return until && (int32_t)(until - now) > 0; }
+
+/* the screen's light in SET's BACKLIGHT steps, as a percent: the firmware turns the glass to it where
+ * it can (config.h RADAR_HAS_DIM). each step about half the one before, which the eye sees as even */
+#define UI_BACKLIGHTS 4
+static inline int ui_backlight_pct(int step)
+{
+    static const uint8_t PCT[UI_BACKLIGHTS] = { 100, 50, 25, 10 };
+    return PCT[step >= 0 && step < UI_BACKLIGHTS ? step : 0];
+}
 
 int  ui_init(ui_t *u, uint32_t now);
 void ui_set_cfg(ui_t *u, const fr_cfg_t *c);
 // copy the sky and the net state into u->snap / u->net before this
 void ui_frame(ui_t *u, uint32_t now);
 void ui_strip(ui_t *u, canvas_t *cv);
+#if RADAR_OVERLAY
+/* (chipguyhere) which rectangles of the page can differ between the states a and b (layout pixels,
+ * x1 / y1 not included; ui_wifi.c): how many were put in r[] (max at least 8), 0 none, -1 all of it */
+typedef struct { int16_t x0, y0, x1, y1; } ui_rect_t;
+int ui_dirty_rects(const ui_t *a, const ui_t *b, ui_rect_t *r, int max);
+/* (chipguyhere) a page that scrolls (the plane list, the setup, the networks): its viewport (layout rows
+ * y0 .. y1 - 1, what gfx_sub clips its rows to), where it is scrolled to, how far it goes, and columns inside
+ * the viewport that do not scroll with it (the setup's scroll bar, bx0 .. bx1 - 1; none if equal). 0: this
+ * page does not scroll, or it all fits. ui_scrolled: the same page drawn scrolled to s (a copy of the ui) */
+typedef struct { int y0, y1, scroll, max, bx0, bx1; } ui_scroll_t;
+int  ui_scroll_info(const ui_t *u, ui_scroll_t *s);
+void ui_scrolled(ui_t *u, int s);
+/* (chipguyhere) what the page shows pressed under the finger (a button, a row), 0 nothing: the scope
+ * under a finger is not a press (it turns or zooms) */
+int  ui_pressed(const ui_t *u);
+#endif
+#if RADAR_OVERLAY
+/* the boards that put the moving things over the frame as the panel is fed (config.h): ui_strip
+ * draws the layer the canvas says (canvas_t.layer). BG leaves out the planes, the sweep and the compass
+ * ring; ui_top_strip draws just those on a canvas of nothing (gfx.h GFX_ALPHA). a field of the canvas,
+ * not a global: the two layers are drawn on different cores at once */
+enum { UI_LAYER_ALL, UI_LAYER_BG, UI_LAYER_TOP };
+void ui_top_strip(ui_t *u, canvas_t *cv);
+/* what the display driver needs to add the sweep itself, in the glass's pixels, and where the
+ * moving layer stops on the right (the square map's panel slides in over it) */
+typedef struct {
+    int      beam;          /* the sweep turns: the radar look on the main page */
+    int      cx, cy, r;     /* its middle and the range ring's radius */
+    uint32_t prim, focus;   /* the theme's colours for its trail and its edge, 0x00RRGGBB */
+    uint32_t turn_ms;       /* once round in this */
+    int      clip_x;        /* the layer is cut off from here rightwards */
+    int      any;           /* 0: nothing moves on this page */
+    int      holes;         /* popups over the scope (the DEMO card, a toast, the update note): nothing moving shows */
+    int      hx0[4], hy0[4], hx1[4], hy1[4];   /* in them, glass pixels, x1 and y1 past the end */
+    int      x0, y0, x1, y1;   /* where it can be, glass pixels, x1 and y1 past the end: no need to look elsewhere */
+    int      ring_only;     /* a finger turns the compass: the layer is the ring alone, made every frame */
+} ui_top_t;
+void ui_top_info(const ui_t *u, ui_top_t *t);
+#endif
 
 void ui_touch(ui_t *u, int down, int x, int y, int rx, int ry, uint32_t now, ui_cmd_t *cmd);
 void ui_button(ui_t *u, int ev, ui_cmd_t *cmd);     /* BOOT: 1 short, 2 long */
@@ -198,6 +298,7 @@ extern const char *ui_screen_name;
 extern uint32_t (*ui_clock_us)(void);
 /* this firmware's version, the first "## " line of CHANGES.md, set by the firmware. NULL: none */
 extern const char *ui_version;
+extern int ui_beta;                                  /* a beta build ("(beta)" on that line): ABOUT says BETA */
 int ui_version_cmp(const char *a, const char *b);   /* <0 a is older, 0 the same, >0 newer: 0.9 < 0.10 */
 int ui_update(const ui_t *u);                       /* the site has a newer one than this */
 #define UI_SCREEN_PICK_MS 8000u            /* BOOT picks the screen this long after power on */

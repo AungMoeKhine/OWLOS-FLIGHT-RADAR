@@ -36,6 +36,9 @@ extern "C" {
 #include "demo.h"
 #include "map.h"
 #include "tiles.h"
+#include "weather.h"
+#include "wx_parse.h"
+#include "sun.h"
 #include "ui.h"
 #include "ui_int.h"
 
@@ -151,6 +154,16 @@ void computeLayout() {
 void adjustBrightness() {
   static int lastAppliedBrightness = -1;
 
+  int pct = ui_backlight_pct(g_ui.backlight);
+  if (g_ui.night) {
+    uint32_t utc = net_utc();
+    if (utc && sun_elevation(g_ui.cfg.lat, g_ui.cfg.lon, utc) < -3.0f) {
+      int npct = ui_backlight_pct(g_ui.night);
+      if (npct < pct) pct = npct;
+    }
+  }
+  int maxBri = constrain((pct * 255) / 100, 20, 255);
+
   if (autoBrightness) {
     static int readings[NUM_LDR_READINGS] = { 0 };
     static int readIndex = 0;
@@ -166,10 +179,10 @@ void adjustBrightness() {
       lastLDRValue = readings[readIndex];
 
       long average = total / NUM_LDR_READINGS;
-      int target = constrain(map(average, 0, 1024, 255, 20), 20, 255);
+      int target = constrain(map(average, 0, 1024, maxBri, 20), 20, maxBri);
 
       // 4-unit hysteresis deadband prevents flicker
-      if (abs(target - lastAppliedBrightness) >= 4) {
+      if (abs(target - lastAppliedBrightness) >= 4 || lastAppliedBrightness > maxBri) {
         lastAppliedBrightness = target;
         activeBrightness = target;
         uint8_t blPin = display.backlightPin();
@@ -177,11 +190,12 @@ void adjustBrightness() {
       }
     }
   } else {
-    if (lastAppliedBrightness != manualBrightness) {
-      lastAppliedBrightness = manualBrightness;
-      activeBrightness = manualBrightness;
+    int target = min(manualBrightness, maxBri);
+    if (lastAppliedBrightness != target) {
+      lastAppliedBrightness = target;
+      activeBrightness = target;
       uint8_t blPin = display.backlightPin();
-      analogWrite(blPin, manualBrightness);
+      analogWrite(blPin, target);
     }
   }
 }
@@ -320,22 +334,26 @@ static void sky_out(void) {
 static void say_cfg(void) {
   const char *curSsid = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID().c_str() : "";
   Serial.printf("OWLOS CFG {\"ssid\":\"%s\",\"nets\":[\"%s\"],\"lat\":%.4f,\"lon\":%.4f,\"place\":\"%s\",\"country\":\"%s\",\"src\":\"%s\",\"key\":false,"
-                "\"up\":%d,\"flip\":%d,\"theme\":%d,\"look\":%d,\"map\":1,\"ground\":%d,\"watch\":\"%s\","
+                "\"up\":%d,\"flip\":%d,\"theme\":%d,\"look\":%d,\"map\":%d,\"ground\":%d,\"watch\":\"%s\","
                 "\"vectors\":%d,\"beam_step\":%d,\"clock\":%d,\"block\":%d,\"autopilot\":%d,\"lost\":%d,\"conflict\":%d,"
-                "\"fl_lo\":%d,\"fl_hi\":%d,\"utc\":%u,\"version\":\"0.8\",\"newest\":\"0.8\","
-                "\"range\":%.2f,\"dist_unit\":%d,\"alt_unit\":%d,\"labels\":%d}\n",
+                "\"fl_lo\":%d,\"fl_hi\":%d,\"utc\":%u,\"version\":\"0.16\",\"newest\":\"0.16\","
+                "\"range\":%.2f,\"dist_unit\":%d,\"alt_unit\":%d,\"labels\":%d,"
+                "\"bare\":%d,\"backlight\":%d,\"night\":%d,\"alerts\":%d,\"names\":%d,\"wxpage\":%d,"
+                "\"temp_unit\":%d,\"pressure_unit\":%d,\"wind_unit\":%d,\"rain_unit\":%d}\n",
                 curSsid, curSsid,
                 (double)g_ui.cfg.lat, (double)g_ui.cfg.lon,
                 g_ui.cfg.place, g_ui.cfg.country,
                 g_ui.cfg.source == SRC_FR24 ? "fr24" : "free",
                 g_ui.cfg.up, g_ui.cfg.flip, g_ui.cfg.theme, g_ui.cfg.look,
-                g_ui.cfg.ground,
+                g_ui.cfg.map, g_ui.cfg.ground,
                 g_ui.watch_text,
                 g_ui.opt.vectors, g_ui.opt.beam_step, g_ui.opt.clock, g_ui.opt.block,
                 g_ui.opt.autopilot, g_ui.opt.lost, g_ui.opt.conflict,
                 g_ui.opt.fl_lo, g_ui.opt.fl_hi,
-                (unsigned)(millis() / 1000u),
-                (double)g_ui.cfg.range, g_ui.cfg.dist_unit, g_ui.cfg.alt_unit, g_ui.cfg.labels);
+                (unsigned)net_utc(),
+                (double)g_ui.cfg.range, g_ui.cfg.dist_unit, g_ui.cfg.alt_unit, g_ui.cfg.labels,
+                g_ui.bare, g_ui.backlight, g_ui.night, g_ui.alerts, g_ui.names, g_ui.wx_page,
+                g_ui.units.temp, g_ui.units.pres, g_ui.units.wind, g_ui.units.rain);
   Serial.flush();
 }
 
@@ -364,8 +382,9 @@ extern "C" int fetch_tile_https(const char *url, void *writer, int (*put_fn)(voi
   esp_http_client_set_header(h, "Accept", "image/png");
 
   int got = 0;
+  int status = 0;
   if (esp_http_client_open(h, 0) == ESP_OK && esp_http_client_fetch_headers(h) >= 0) {
-    int status = esp_http_client_get_status_code(h);
+    status = esp_http_client_get_status_code(h);
     if (status == 200) {
       int r;
       uint32_t totalBytes = 0;
@@ -373,13 +392,18 @@ extern "C" int fetch_tile_https(const char *url, void *writer, int (*put_fn)(voi
         if (put_fn) put_fn(writer, buf, (uint32_t)r);
         totalBytes += r;
       }
-      if (esp_http_client_is_complete_data_received(h) || totalBytes > 500) {
+      if (esp_http_client_is_complete_data_received(h) && totalBytes > 8) {
         got = 1;
         Serial.printf("[TILE] Downloaded %s (%u bytes)\n", url, totalBytes);
+      } else {
+        got = -1;  // Broken/truncated tile: stop this round
       }
     } else {
       Serial.printf("[TILE] %s HTTP %d\n", url, status);
+      if (status == 403 || status == 429) got = -1;
     }
+  } else {
+    got = -1;  // No answer: stop this round so planes are not stalled
   }
   esp_http_client_close(h);
   esp_http_client_cleanup(h);
@@ -387,10 +411,14 @@ extern "C" int fetch_tile_https(const char *url, void *writer, int (*put_fn)(voi
 }
 
 void map_service(const fr_cfg_t *c) {
-  if (!c->map) return;
+  if (!c->map || c->look == LOOK_WEATHER) return;
   int w, h, disc;
   ui_ground_size(c, &w, &h, &disc);
   float kpx = ui_ground_kpx(c);
+  if (!disc && !psramFound() && w > 240) {
+    h = ((h * 240) / w + 7) & ~7;
+    w = 240;
+  }
   if (!disc && w < GFX_PW) {
     kpx = kpx * ((float)w / (float)GFX_PW);
   }
@@ -419,9 +447,17 @@ void map_service(const fr_cfg_t *c) {
   int read = 0;
   for (int k = 0; k < s_plan.ntiles; k++) {
     tile_src_t src;
-    if (!tiles_open(&s_plan.tiles[k], &src)) continue;
+    if (!tiles_open(&s_plan.tiles[k], &src)) {
+      Serial.printf("[MAP] tile %d (%d/%d/%d) not in cache\n", k, s_plan.tiles[k].z, (int)s_plan.tiles[k].x, (int)s_plan.tiles[k].y);
+      continue;
+    }
     int r = map_tile(&s_map, &s_plan, k, tiles_read, &src);
-    read += (r == PNG_OK);
+    if (r == PNG_OK) {
+      read++;
+    } else {
+      Serial.printf("[MAP] tile %d (%d/%d/%d) decode err=%d (heap=%u)\n", k, s_plan.tiles[k].z, (int)s_plan.tiles[k].x, (int)s_plan.tiles[k].y, r, (unsigned)ESP.getFreeHeap());
+      if (r == PNG_BAD) tiles_drop(&s_plan.tiles[k]);
+    }
   }
   map_end(&s_map, &s_plan);
   s_map_read = read;
@@ -467,6 +503,68 @@ static void home_find() {
 #define FREE_EVERY_MS 5000u
 
 // â”€â”€ Core 0 Network Fetch Task (Faithful Denis Kirin Architecture) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Weather Service (Open-Meteo, no key needed, every 30 min) ─────────────────
+#define WX_EVERY_MS (30u * 60u * 1000u)
+#define WX_RETRY_MS (60u * 1000u)
+#define WX_BUF      4096
+static weather_t s_wx[2];
+static volatile int s_wx_cur = -1;
+
+static void wx_service(const fr_cfg_t *c) {
+  static uint32_t asked = 0;
+  static int heard = 0;
+  static float for_lat = 999.0f, for_lon = 999.0f;
+  const float lat = roundf(c->lat * 10.0f) / 10.0f;
+  const float lon = roundf(c->lon * 10.0f) / 10.0f;
+  const uint32_t now = millis();
+  if (lat == for_lat && lon == for_lon && asked && now - asked < (heard ? WX_EVERY_MS : WX_RETRY_MS)) return;
+  asked = now ? now : 1;
+  heard = 0;
+
+  char *buf = (char *)malloc(WX_BUF);
+  if (!buf) {
+    Serial.println("[WX] No memory for weather buffer");
+    return;
+  }
+  int next_idx = (s_wx_cur == 0) ? 1 : 0;
+  weather_t *w = &s_wx[next_idx];
+  static char url[512];
+  text_t t = { buf, 0, WX_BUF };
+  int status = 0;
+
+  buf[0] = 0;
+  wx_url_forecast(url, sizeof(url), lat, lon);
+  net_get(url, NULL, to_text, &t, &status);
+  if (status == 200 && t.n < WX_BUF - 1 && wx_parse_forecast(buf, w)) {
+    t.n = 0; buf[0] = 0; status = 0;
+    wx_url_air(url, sizeof(url), lat, lon);
+    net_get(url, NULL, to_text, &t, &status);
+    int air = (status == 200 && t.n < WX_BUF - 1 && wx_parse_air(buf, w));
+
+    t.n = 0; buf[0] = 0; status = 0;
+    wx_url_past(url, sizeof(url), lat, lon);
+    net_get(url, NULL, to_text, &t, &status);
+    int past = (status == 200 && t.n < WX_BUF - 1 && wx_parse_past(buf, w));
+    if (!past && s_wx_cur >= 0 && s_wx[s_wx_cur].at) {
+      wx_past_from(w, &s_wx[s_wx_cur]);
+    }
+
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+      s_wx_cur = next_idx;
+      xSemaphoreGive(s_lock);
+    }
+    heard = 1;
+    for_lat = lat;
+    for_lon = lon;
+    Serial.printf("[WX] Forecast updated: %d.%d C, %u hPa, wind %d km/h, air %s, past %s\n",
+                  w->now_t10 / 10, abs(w->now_t10) % 10, (unsigned)(w->now_hpa10 / 10),
+                  w->wind_kmh, air ? "ok" : "none", past ? "ok" : "none");
+  } else {
+    Serial.printf("[WX] HTTP %d (%d bytes), not parsed\n", status, t.n);
+  }
+  free(buf);
+}
+
 void networkTask(void *pvParameters) {
   (void)pvParameters;
   static sky_reader_t rd;
@@ -513,6 +611,11 @@ void networkTask(void *pvParameters) {
         s_demo_on = demo;
         g_ui.net.demo = demo;
         xSemaphoreGive(s_lock);
+      }
+      if (demo && configured && !up) {
+        Serial.println("[WIFI] Saved network not reached within 20s. Disconnecting to idle STA.");
+        WiFi.disconnect();
+        toast(&g_ui, "SAVED WIFI NOT FOUND");
       }
     }
 
@@ -606,6 +709,7 @@ void networkTask(void *pvParameters) {
                       FREE_NAME[server], status, len, ms, rd.total, n, planes,
                       (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
       }
+      wx_service(&c);
     }
 
     // Wait for next poll or wake immediately on UI interaction
@@ -822,7 +926,15 @@ bool geocodeLocation(const char *query) {
 // â”€â”€ Touch Gesture & Interaction Handling â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 void handleTouch() {
   uint16_t tx = 0, ty = 0;
-  bool down = tft.getTouch(&tx, &ty);
+  static bool s_boot_lifted = false;
+  static bool s_prev_down = false;
+  bool raw_down = (millis() >= 1500u) ? tft.getTouch(&tx, &ty) : false;
+  if (!s_boot_lifted) {
+    if (raw_down) raw_down = false;
+    else s_boot_lifted = true;
+  }
+  bool down = raw_down && s_prev_down;
+  s_prev_down = raw_down;
 
   if (down) {
     light_touch(&g_light);
@@ -833,6 +945,18 @@ void handleTouch() {
 
   if (cmd.light_test) {
     light_test(&g_light, millis());
+  }
+
+  if (cmd.bare || cmd.backlight || cmd.night || cmd.alerts || cmd.units || cmd.names) {
+    prefs.begin("owlos_radar", false);
+    if (cmd.bare) prefs.putInt("bare", g_ui.bare);
+    if (cmd.backlight) prefs.putInt("backlight", g_ui.backlight);
+    if (cmd.night) prefs.putInt("night", g_ui.night);
+    if (cmd.alerts) prefs.putInt("alerts", g_ui.alerts);
+    if (cmd.names) prefs.putInt("names", g_ui.names);
+    if (cmd.units) prefs.putBytes("units", &g_ui.units, sizeof(g_ui.units));
+    prefs.end();
+    if (page_there()) say_cfg();
   }
 
   // If configuration changed, save to Preferences and sync to WebSerial
@@ -872,11 +996,26 @@ void handleTouch() {
   // Wi-Fi scan requested from screen (e.g. entering Wi-Fi page or tapping LOOK AGAIN)
   if (cmd.scan) {
     Serial.println("[WIFI] Wi-Fi scan requested from screen...");
+    WiFi.disconnect();               // Abort any ongoing connection/reconnect attempts
+    delay(50);                       // Allow Wi-Fi event handler to transition to idle
     WiFi.mode(WIFI_STA);
     WiFi.scanDelete();
-    WiFi.scanNetworks(true, false);  // async = true, show_hidden = false
-    g_ui.net.scan = SCAN_RUNNING;
-    s_scan_start_ms = millis();
+
+    int16_t res = WiFi.scanNetworks(true, false);  // async = true, show_hidden = false
+    if (res == WIFI_SCAN_FAILED) {
+      // Retry once after brief yield in case Wi-Fi task needed an extra moment to settle
+      delay(50);
+      res = WiFi.scanNetworks(true, false);
+    }
+
+    if (res == WIFI_SCAN_FAILED) {
+      Serial.println("[WIFI] Scan failed to start!");
+      g_ui.net.scan = SCAN_FAILED;
+      s_scan_start_ms = 0;
+    } else {
+      g_ui.net.scan = SCAN_RUNNING;
+      s_scan_start_ms = millis();
+    }
   }
 
   // Wi-Fi network selected and password entered on screen
@@ -931,7 +1070,7 @@ void handleTouch() {
   }
 }
 
-// â”€â”€ Frame Rendering Pipeline (Strip-by-Strip Blit) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Frame Rendering Pipeline (Strip-by-Strip Blit) ────────────────────────────
 void renderFrame() {
   canvas_t cv;
   cv.px = g_strip_px;
@@ -940,6 +1079,7 @@ void renderFrame() {
   // 1. Copy fresh aircraft snapshot to g_ui.snap under lock (only ~2 microseconds)
   if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(50)) == pdTRUE) {
     memcpy(&g_ui.snap, &g_sky, sizeof(sky_t));
+    g_ui.wx = (s_wx_cur >= 0) ? &s_wx[s_wx_cur] : NULL;
     xSemaphoreGive(s_lock);
   }
 
@@ -947,19 +1087,30 @@ void renderFrame() {
   g_ui.net.wifi = (WiFi.status() == WL_CONNECTED);
   g_ui.net.configured = (savedSSID.length() > 0);
   g_ui.net.demo = !g_ui.net.wifi;
+  g_ui.net.utc = net_utc();
   if (g_ui.net.wifi) {
     strncpy(g_ui.net.ssid, WiFi.SSID().c_str(), sizeof(g_ui.net.ssid) - 1);
     strncpy(g_ui.net.ip, WiFi.localIP().toString().c_str(), sizeof(g_ui.net.ip) - 1);
   }
 
-  // WebSerial plane selection sync
+  // WebSerial plane selection & weather page sync
   if (page_there() && g_ui.sel != s_sel_told) {
     s_sel_told = g_ui.sel;
     Serial.printf("OWLOS SEL %06x\n", (unsigned)s_sel_told);
   }
+  static int s_wxpage_told = -1;
+  if (page_there() && g_ui.wx_page != s_wxpage_told) {
+    s_wxpage_told = g_ui.wx_page;
+    Serial.printf("OWLOS WXPAGE %d\n", (int)g_ui.wx_page);
+  }
 
   // 2. Perform frame layout & motion interpolation (runs freely outside lock)
   ui_frame(&g_ui, millis());
+
+  if (g_ui.alert_new) {
+    light_event(&g_light, LIGHT_WEATHER, millis());
+  }
+  light_hold(&g_light, LIGHT_WEATHER, wx_alert_worst(&g_ui.alert) >= 0, millis());
 
   // 3. Render strips and blast to display via 80 MHz SPI bus (runs freely outside lock)
   for (int y0 = 0; y0 < GFX_PH; y0 += STRIP_H) {
@@ -1025,7 +1176,16 @@ void setup() {
   // 2. Dynamic Hardware Auto-Setup
   pinMode(0, INPUT_PULLUP);  // BOOT button
   tft.autoSetup(screenRotation);
-  tft.setSpiClock(80000000);  // 80 MHz High-Speed SPI Acceleration
+  // AMK v1.8.0 80 MHz High-Speed SPI Acceleration & Refresh Tuning
+  cydr_speed_test_t speedRec;
+  if (tft.loadSpeedTest(speedRec) && speedRec.result == CYDR_SPEED_PASSED) {
+    tft.changeSpiClock(80000000);
+    Serial.println(F("[AMK v1.8.0] Verified 80 MHz SPI Clock Activated (0 errors)"));
+  } else {
+    tft.setSpiClock(80000000);
+    Serial.println(F("[AMK v1.8.0] 80 MHz High-Speed SPI Clock Activated"));
+  }
+  tft.applyRefreshChoice();
   tft.autoCalibrate();
   tft.setSwapBytes(true);
   tft.fillScreen(0x0000);
@@ -1061,7 +1221,7 @@ void setup() {
   // 7. Initialize Authentic OWLOS Core UI
   ui_screen_name = "CYD Universal";
   ui_clock_us = my_clock_us;
-  ui_version = "0.4";
+  ui_version = "0.16";
   map_mem = iram_first;  // Matches Denis Kirin's main.c: iram_first preserves DRAM for TLS
 
   s_lock = xSemaphoreCreateMutex();
@@ -1103,6 +1263,18 @@ void setup() {
   }
   if (prefs.isKey("light")) {
     prefs.getBytes("light", &g_ui.light, sizeof(g_ui.light));
+    if (g_ui.light.version < LIGHT_CFG_VERSION) {
+      g_ui.light.on[LIGHT_WEATHER] = 1;
+      g_ui.light.version = LIGHT_CFG_VERSION;
+    }
+  }
+  g_ui.bare = prefs.getInt("bare", 0);
+  g_ui.backlight = prefs.getInt("backlight", 0);
+  g_ui.night = prefs.getInt("night", 0);
+  g_ui.alerts = prefs.getInt("alerts", WXA_ALL);
+  g_ui.names = prefs.getInt("names", NAMES_SOFT);
+  if (prefs.isKey("units")) {
+    prefs.getBytes("units", &g_ui.units, sizeof(g_ui.units));
   }
   if (prefs.isKey("watch")) {
     String w = prefs.getString("watch", "");
@@ -1178,7 +1350,7 @@ void handleSerialCommands() {
           uint8_t m[6] = { 0 };
           WiFi.macAddress(m);
           const char *boardBuild = (GFX_PW >= 450) ? "st7796" : "ili9341";
-          Serial.printf("OWLOS READY flight-radar 0.8 %s %02x%02x%02x%02x%02x%02x\n",
+          Serial.printf("OWLOS READY flight-radar 0.16 %s %02x%02x%02x%02x%02x%02x\n",
                         boardBuild, m[0], m[1], m[2], m[3], m[4], m[5]);
         } else if (cmdLine.startsWith("OWLOS GET")) {
           say_cfg();
@@ -1259,6 +1431,29 @@ void handleSerialCommands() {
           if (opt_changed) {
             prefs.begin("owlos_radar", false);
             prefs.putBytes("opt", &g_ui.opt, sizeof(g_ui.opt));
+            prefs.end();
+          }
+
+          // 3b. v0.16 View, Weather & Display Options
+          bool v16_changed = false;
+          if (getJsonNum(j, "wxpage", &v) && v >= 0 && v < WX_PAGES) { g_ui.wx_page = (uint8_t)v; }
+          if (getJsonNum(j, "bare", &v)) { g_ui.bare = (v != 0); v16_changed = true; }
+          if (getJsonNum(j, "backlight", &v) && v >= 0 && v < UI_BACKLIGHTS) { g_ui.backlight = (uint8_t)v; v16_changed = true; }
+          if (getJsonNum(j, "night", &v) && v >= 0 && v < UI_BACKLIGHTS) { g_ui.night = (uint8_t)v; v16_changed = true; }
+          if (getJsonNum(j, "alerts", &v) && v >= 0 && v <= WXA_ALL) { g_ui.alerts = (uint8_t)v; v16_changed = true; }
+          if (getJsonNum(j, "names", &v) && v >= 0 && v < NAMES_STYLES) { g_ui.names = (uint8_t)v; v16_changed = true; }
+          if (getJsonNum(j, "temp_unit", &v) && v >= 0 && v < TEMP_UNITS) { g_ui.units.temp = (uint8_t)v; v16_changed = true; }
+          if (getJsonNum(j, "pressure_unit", &v) && v >= 0 && v < PRES_UNITS) { g_ui.units.pres = (uint8_t)v; v16_changed = true; }
+          if (getJsonNum(j, "wind_unit", &v) && v >= 0 && v < WIND_UNITS) { g_ui.units.wind = (uint8_t)v; v16_changed = true; }
+          if (getJsonNum(j, "rain_unit", &v) && v >= 0 && v < RAIN_UNITS) { g_ui.units.rain = (uint8_t)v; v16_changed = true; }
+          if (v16_changed) {
+            prefs.begin("owlos_radar", false);
+            prefs.putInt("bare", g_ui.bare);
+            prefs.putInt("backlight", g_ui.backlight);
+            prefs.putInt("night", g_ui.night);
+            prefs.putInt("alerts", g_ui.alerts);
+            prefs.putInt("names", g_ui.names);
+            prefs.putBytes("units", &g_ui.units, sizeof(g_ui.units));
             prefs.end();
           }
 

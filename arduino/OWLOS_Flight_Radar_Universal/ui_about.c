@@ -5,6 +5,7 @@
 #include "qr_site.h"
 
 const char *ui_version;
+int ui_beta;
 
 // one number of a version and the dot after it: "0.10" gives 0, then 10
 static long part(const char **s)
@@ -29,7 +30,10 @@ int ui_update(const ui_t *u)
     return ui_version && u->newest[0] && ui_version_cmp(u->newest, ui_version) > 0;
 }
 
-void update_text(const ui_t *u, char *buf, int sz) { snprintf(buf, (size_t)sz, "NEW VERSION %s", u->newest); }
+void update_text(const ui_t *u, char *buf, int sz, int short_form)
+{
+    snprintf(buf, (size_t)sz, short_form ? "NEW %s" : "NEW VERSION %s", u->newest);
+}
 
 void about_open(ui_t *u)
 {
@@ -41,10 +45,8 @@ void about_open(ui_t *u)
  * reads a light code on a dark screen less surely. modules as big as the screen lets them be */
 #if RADAR_ROUND
 #define QR_PX 3                    /* pixels a module */
-#elif GFX_H >= 320
-#define QR_PX 5
 #else
-#define QR_PX 4
+#define QR_PX (GFX_H >= 320 ? 5 : 4)
 #endif
 #define QR_EDGE 2                  /* modules of light round it */
 #define QR_W    ((QR_SITE_N + 2 * QR_EDGE) * QR_PX)
@@ -97,7 +99,7 @@ void about_draw(ui_t *u, canvas_t *cv)
 {
     char said[48], ver[24], site[64];
     const uint32_t said_col = site_said(u, said, sizeof said);
-    snprintf(ver, sizeof ver, "%s", ui_version && ui_version[0] ? ui_version : "?");
+    snprintf(ver, sizeof ver, "%s%s", ui_version && ui_version[0] ? ui_version : "?", ui_beta ? " BETA" : "");
     site_name(site, sizeof site);
 #if RADAR_ROUND
     // the glass: the code in the middle, the version over it, what the site said under it

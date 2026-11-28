@@ -19,3 +19,5 @@ tools/WorldBake/obj/
 web/twin*.js
 web/twin*.wasm
 _public/
+arduino/OWLOS_Flight_Radar_Universal/build/
+arduino/OWLOS_Flight_Radar_Universal/*.bin

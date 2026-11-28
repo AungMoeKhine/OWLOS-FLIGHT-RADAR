@@ -33,10 +33,14 @@ extern int GFX_PH;
 #define RADAR_RGB_BUS 0
 #define RADAR_ROUND 0
 #define RADAR_EPAPER 0
+#define RADAR_OVERLAY 0
+#define RADAR_OVERLAY_COLS 0
 #define RADAR_TOUCH_CAL 1
 #define RADAR_HAS_TOUCH 1
 #define RADAR_HAS_LED 1
 #define RADAR_LED_RED_PIN 1
+#define RADAR_HAS_BUTTON 1
+#define RADAR_HAS_DIM 1
 
 #define RADAR_NAME "OWLOS FLIGHTS"
 #define RADAR_BOARD "CYD Universal"

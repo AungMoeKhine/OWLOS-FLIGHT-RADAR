@@ -18,7 +18,7 @@ static const char *TAG = "tiles";
 #define SECTOR    4096u
 #define MAGIC     0x544D534Fu          /* "OSMT" */
 #define HEAD      32u
-#define MAX_TILE  (160u * 1024u)       /* a tile bigger than this is not kept */
+#define MAX_TILE  (48u * 1024u)        /* a tile bigger than this is not kept; fits min_spiffs (192 KB) */
 #define MAX_KEPT  128
 
 typedef struct { uint32_t magic; int32_t z, x, y; uint32_t len, seq, spare[2]; } head_t;
@@ -74,6 +74,15 @@ int tiles_init(void)
 }
 
 int tiles_have(const tile_id_t *t) { return find(t) >= 0; }
+
+void tiles_drop(const tile_id_t *t)
+{
+    int i = find(t);
+    if (i < 0) return;
+    const uint32_t zero = 0;
+    esp_partition_write(s_part, s_kept[i].off, &zero, sizeof zero);
+    forget(i);
+}
 
 int tiles_open(const tile_id_t *t, tile_src_t *s)
 {
@@ -142,11 +151,13 @@ int tiles_fetch(const tile_id_t *t, int n)
         if (!map_url(&t[k], url, sizeof url)) continue;
         writer_t w;
         w_begin(&w);
-        if (fetch_tile_https(url, &w, (int (*)(void*, const void*, uint32_t))w_put) && w_end(&w, &t[k])) {
+        int fr = fetch_tile_https(url, &w, (int (*)(void*, const void*, uint32_t))w_put);
+        if (fr > 0 && w_end(&w, &t[k])) {
             got++;
             fresh++;
         } else {
             ESP_LOGW(TAG, "%s fetch failed", url);
+            if (fr < 0) break;
         }
     }
     if (fresh) ESP_LOGI(TAG, "%d new tiles, %d kept in all", fresh, s_n);
